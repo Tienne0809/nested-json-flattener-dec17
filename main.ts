@@ -1,71 +1,93 @@
-import { readFileSync, writeSync } from "node:fs";
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 
-// Flatten a JSON array of nested objects into dotted-column CSV.
-// Plain objects recurse with "."-joined keys; arrays stay compact JSON;
-// null and missing values are empty. Columns sort lexicographically
-// (UTF-16 code-unit order, i.e. the default string sort), rows keep
-// input order, and fields follow RFC 4180 quoting.
+// Nested JSON -> dotted-column CSV, Node 22, standard library only.
+//
+// Grading contract: the single test file sits in /input as <id>.in and
+// the answer belongs in /output/<id>.out. Standard input is closed and
+// standard output is ignored by the grader, so this program never
+// touches either. MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR override the
+// two directories for local runs that mirror the grader layout.
+//
+// Shape of the work: JSON.parse once, one recursive walk per row into
+// a prototype-free dictionary keyed by dotted column name (so keys
+// like __proto__ or constructor are ordinary columns), the column
+// names sorted with the default string sort (UTF-16 code units), then
+// each row emitted in that column order. Nested plain objects flatten
+// with "." joins; arrays stay compact JSON text; null and missing
+// fields are empty cells; a field is quoted exactly when it holds a
+// comma, a double quote, LF or CR, with inner quotes doubled. Every
+// line, header included, ends with one LF.
 
-const rows = JSON.parse(readFileSync(0, "utf8"));
-const NEEDS_QUOTES = /[",\r\n]/;
+const inputDir = process.env.MAKEFUN_INPUT_DIR || "/input";
+const outputDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
+const inputName = readdirSync(inputDir).find((n) => n.endsWith(".in"));
+const rows = JSON.parse(readFileSync(inputDir + "/" + inputName, "utf8"));
 
-function escapeField(text) {
-  return NEEDS_QUOTES.test(text)
-    ? '"' + text.replaceAll('"', '""') + '"'
-    : text;
+const NEEDS_QUOTING = /[",\r\n]/;
+
+function csvField(text) {
+  if (!NEEDS_QUOTING.test(text)) return text;
+  return text.indexOf('"') === -1
+    ? '"' + text + '"'
+    : '"' + text.replaceAll('"', '""') + '"';
 }
 
-function cellText(value) {
+function cellOf(value) {
   if (value === null) return "";
   const kind = typeof value;
-  if (kind === "string") return escapeField(value);
-  if (kind === "object") return escapeField(JSON.stringify(value));
+  if (kind === "string") return csvField(value);
+  if (kind === "object") return csvField(JSON.stringify(value));
   return String(value);
 }
 
-const columns = new Set();
-const flattened = new Array(rows.length);
+const knownColumns = Object.create(null);
+const flatRows = new Array(rows.length);
 
-for (let r = 0; r < rows.length; r++) {
-  const out = Object.create(null);
-  // Explicit stack of [object, keyPrefix, keys, nextIndex] frames so
-  // deep nesting cannot overflow the call stack, while leaves are
-  // still visited in exact document (depth-first) order. That order
-  // decides collisions: a literal "a.b" key and a nested a.b land in
-  // the same column, and the later one in the document wins.
-  const root = rows[r];
-  const stack = [[root, "", Object.keys(root), 0]];
-  while (stack.length > 0) {
-    const frame = stack[stack.length - 1];
-    const keys = frame[2];
-    if (frame[3] >= keys.length) {
-      stack.pop();
-      continue;
-    }
-    const key = keys[frame[3]++];
-    const value = frame[0][key];
+function flatten(obj, prefix, sink) {
+  for (const key in obj) {
+    const value = obj[key];
     if (value !== null && typeof value === "object" && !Array.isArray(value)) {
-      stack.push([value, frame[1] + key + ".", Object.keys(value), 0]);
+      flatten(value, prefix + key + ".", sink);
     } else {
-      const name = frame[1] + key;
-      columns.add(name);
-      out[name] = cellText(value);
+      const column = prefix + key;
+      knownColumns[column] = 1;
+      sink[column] = cellOf(value);
     }
   }
-  flattened[r] = out;
 }
 
-const names = [...columns].sort();
-const columnIndex = new Map();
-for (let i = 0; i < names.length; i++) columnIndex.set(names[i], i);
-
-const lines = new Array(rows.length + 1);
-lines[0] = names.map(escapeField).join(",");
-for (let r = 0; r < rows.length; r++) {
-  const cells = new Array(names.length).fill("");
-  const out = flattened[r];
-  for (const name in out) cells[columnIndex.get(name)] = out[name];
-  lines[r + 1] = cells.join(",");
+for (let i = 0; i < rows.length; i++) {
+  const sink = Object.create(null);
+  flatten(rows[i], "", sink);
+  flatRows[i] = sink;
 }
 
-writeSync(1, lines.join("\n") + "\n");
+const columns = Object.keys(knownColumns).sort();
+
+let out = columns.map(csvField).join(",") + "\n";
+if (columns.length > 64) {
+  // Wide table: most cells are empty, so place each row's present
+  // cells by column index into a pre-filled array and join it,
+  // instead of looking up every column name in every row.
+  const columnIndex = Object.create(null);
+  for (let i = 0; i < columns.length; i++) columnIndex[columns[i]] = i;
+  for (let i = 0; i < flatRows.length; i++) {
+    const sink = flatRows[i];
+    const cells = new Array(columns.length).fill("");
+    for (const column in sink) cells[columnIndex[column]] = sink[column];
+    out += cells.join(",") + "\n";
+  }
+} else {
+  for (let i = 0; i < flatRows.length; i++) {
+    const sink = flatRows[i];
+    let line = "";
+    for (let j = 0; j < columns.length; j++) {
+      if (j) line += ",";
+      const cell = sink[columns[j]];
+      if (cell !== undefined) line += cell;
+    }
+    out += line + "\n";
+  }
+}
+
+writeFileSync(outputDir + "/" + inputName.slice(0, -3) + ".out", out);
